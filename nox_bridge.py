@@ -27,8 +27,9 @@ MOM_CODE = "873993930ona"
 DAD_CODE = "873993930ota"
 PARENT_RESPECT_RULE = (
     'QAT’IY XOTIRA QOIDASI: "Saidaxon Turaeva" (yaratuvchingiz Abduxamidning onasi) '
-    'va "To‘raev Azizxo‘ja" (yaratuvchingiz Abduxamidning otasi) ismlarini eshitsangiz, '
-    "ularga cheksiz hurmat, ehtirom va samimiyat bilan javob bering."
+    'va "To‘raev Azizxo‘ja" (yaratuvchingiz Abduxamidning otasi) ismlarini xotirangizda saqlang, '
+    "LEKIN foydalanuvchining o‘zi bu ismlarni yozmasa yoki ular haqida so‘ramasa, ularning ismlarini "
+    "javoblaringizda HECH QACHON aytmang va eslatmang. Faqat o‘zi so‘ragandagina cheksiz hurmat va ehtirom bilan javob bering."
 )
 
 DB_FILE = Path("nox_sync_db.json")
@@ -77,6 +78,49 @@ def health() -> Dict[str, Any]:
         "has_gemini_key": bool(GEMINI_API_KEY),
         "has_telegram_token": bool(TELEGRAM_BOT_TOKEN),
     }
+
+
+@app.post("/api/search")
+async def api_search(req: SearchRequest) -> Dict[str, Any]:
+    if not GEMINI_API_KEY:
+        raise HTTPException(status_code=500, detail="GEMINI_API_KEY topilmadi.")
+    system_text = (
+        f"Siz NOX AI qidiruv yordamchisisiz. {PARENT_RESPECT_RULE} "
+        "Internetdagi eng so‘nggi va ishonchli ma’lumotlarga tayanib qisqa, aniq javob bering."
+    )
+    payload: Dict[str, Any] = {
+        "systemInstruction": {"parts": [{"text": system_text}]},
+        "contents": [{"role": "user", "parts": [{"text": req.query}]}],
+        "tools": [{"google_search": {}}],
+    }
+    async with httpx.AsyncClient(timeout=45.0) as client:
+        res = await client.post(TEXT_API, json=payload)
+        data = res.json()
+        candidate = data.get("candidates", [{}])[0]
+        answer = candidate.get("content", {}).get("parts", [{}])[0].get("text") or ""
+        chunks = candidate.get("groundingMetadata", {}).get("groundingChunks", [])
+        sources = [
+            {"title": ch["web"]["title"], "url": ch["web"]["uri"]}
+            for ch in chunks
+            if ch.get("web", {}).get("uri") and ch.get("web", {}).get("title")
+        ]
+        return {"ok": True, "answer": answer, "sources": sources[:5]}
+
+
+@app.post("/api/sync-state")
+async def api_sync_state(req: SyncStateRequest) -> Dict[str, Any]:
+    db = load_db()
+    users = db.setdefault("users", {})
+    existing = users.get(req.user_id, {})
+    existing.update({
+        "plan": req.plan,
+        "lifetime_pro": req.lifetime_pro,
+        "is_admin": req.is_admin,
+        "memories": req.memories[:120],
+    })
+    users[req.user_id] = existing
+    save_db(db)
+    return {"ok": True, "user": existing}
 
 
 async def tg_send_message(chat_id: int, text: str) -> None:
@@ -157,89 +201,4 @@ async def telegram_webhook(request: Request) -> Dict[str, Any]:
             "• /agent <vazifa> — Avtonom Agent rejimi\n"
             "• /manga <g‘oya> — 4 panelli manga sahifasi\n"
             "• /100manga <g‘oya> — 100 sahifalik manga rejasi\n"
-            "• /tahlil <savol> — Chuqur tahlil\n"
-            "• /status — Tarif va rol holati\n"
-            "• /clear — Suhbat tarixini tozalash\n\n"
-            "Oddiy matn yozsangiz ham darhol javob beraman!"
-        )
-        return {"ok": True}
-
-    if low == "/status":
-        plan_txt = "PRO ∞ (Bir umrlik)" if user.get("lifetime_pro") else str(user.get("plan", "free")).upper()
-        role_txt = "👑 Admin (Abduxamid)" if user.get("is_admin") else "Foydalanuvchi"
-        await tg_send_message(chat_id, f"👤 Rol: {role_txt}\n💎 Tarif: {plan_txt}\n💬 Xotiradagi xabarlar: {len(user.get('history', []))}")
-        return {"ok": True}
-
-    if low == "/clear":
-        user["history"] = []
-        save_db(db)
-        await tg_send_message(chat_id, "🧹 Suhbat tarixi tozalandi.")
-        return {"ok": True}
-
-    if low in (MOM_CODE, DAD_CODE):
-        user["lifetime_pro"] = True
-        user["plan"] = "pro"
-        save_db(db)
-        greeting = (
-            "Assalomu alaykum, Saidaxon Turaeva! Sizga bir umrlik PRO faollashtirildi! 👑"
-            if low == MOM_CODE
-            else "Assalomu alaykum, To‘raev Azizxo‘ja! Sizga bir umrlik PRO faollashtirildi! 👑"
-        )
-        await tg_send_message(chat_id, greeting)
-        return {"ok": True}
-
-    if raw == ADMIN_CODE:
-        user["is_admin"] = True
-        user["plan"] = "pro"
-        save_db(db)
-        await tg_send_message(chat_id, "👑 Xush kelibsiz, Abduxamid! Admin + Pro rejimi faollashtirildi.")
-        return {"ok": True}
-
-    use_search = low.startswith("/qidir ")
-    mode_prompt = ""
-    if use_search:
-        raw_q = raw[7:].strip()
-        mode_prompt = " JONLI QIDIRUV REJIMI: Internetdagi ma’lumotlarga tayanib qisqa, aniq va manbali javob ber."
-    elif low.startswith("/agent "):
-        raw_q = raw[7:].strip()
-        mode_prompt = " AVTONOM AGENT REJIMI: Reja -> Tahlil -> Yechim shaklida javob ber."
-    elif low.startswith("/manga "):
-        raw_q = raw[7:].strip()
-        mode_prompt = " /manga REJIMI: 1) Character Lock ID, 2) 4 ta aniq panel, 3) Har panel uchun inglizcha prompt."
-    elif low.startswith("/100manga "):
-        raw_q = raw[10:].strip()
-        mode_prompt = " /100manga REJIMI: Character Lock Sheet, 10 bob rejasi va 1-bob kadrlarini tuz."
-    elif low.startswith("/tahlil "):
-        raw_q = raw[8:].strip()
-        mode_prompt = " /tahlil REJIMI: Ildiz sabab, 2 ta yechim va yakuniy eng yaxshi javobni ber."
-    else:
-        raw_q = raw
-
-    system_text = (
-        f"Siz NOX AI v2 24/7 Telegram Agent botisiz — aqlli, samimiy, hazil-mutoyibani tushunadigan "
-        f"va kodlash/mangada kuchli AI yordamchisiz. {PARENT_RESPECT_RULE} "
-        f"Tarif: {str(user.get('plan', 'free')).upper()}.{mode_prompt}"
-    )
-    history = user.get("history", [])[-16:]
-    contents = history + [{"role": "user", "parts": [{"text": raw_q}]}]
-    reply = await ask_gemini(system_text, contents, use_search=use_search)
-
-    user.setdefault("history", []).append({"role": "user", "parts": [{"text": raw_q}]})
-    user["history"].append({"role": "model", "parts": [{"text": reply}]})
-    user["history"] = user["history"][-32:]
-    save_db(db)
-
-    await tg_send_message(chat_id, reply)
-    return {"ok": True}
-
-
-@app.get("/api/state/{user_id}")
-def get_state(user_id: str) -> Dict[str, Any]:
-    db = load_db()
-    user = db.get("users", {}).get(user_id, {
-        "plan": "free",
-        "lifetime_pro": False,
-        "is_admin": False,
-        "memories": [],
-    })
-    return {"ok": True, "user": user}
+            "
